@@ -557,7 +557,12 @@ public class MainActivity extends Activity {
             if (!Long.valueOf(it.id).equals(view.getTag())) return;  // row already recycled
             Bitmap b;
             try {
-                b = getContentResolver().loadThumbnail(media, new Size(px, px), null);
+                // Audio: only cover art embedded in the file itself. MediaStore's audio thumbnail
+                // falls back to any picture in the same folder, so a podcast next to photos
+                // would show a random photo.
+                b = it.kind == AUDIO ? embeddedArt(it.file, px)
+                        : getContentResolver().loadThumbnail(media, new Size(px, px), null);
+                if (b == null) throw new java.io.FileNotFoundException("no cover art");
             } catch (Exception e) {
                 runOnUiThread(() -> noThumb.add(it.id));
                 return;
@@ -571,6 +576,27 @@ public class MainActivity extends Activity {
                 }
             });
         });
+    }
+
+    /** Cover art stored inside an audio file (ID3 APIC, MP4 covr…), downsampled; null if none. */
+    private static Bitmap embeddedArt(File f, int px) throws java.io.IOException {
+        android.media.MediaMetadataRetriever r = new android.media.MediaMetadataRetriever();
+        try {
+            r.setDataSource(f.getAbsolutePath());
+            byte[] art = r.getEmbeddedPicture();
+            if (art == null) return null;
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(art, 0, art.length, o);
+            o.inSampleSize = 1;
+            while (Math.min(o.outWidth, o.outHeight) / (o.inSampleSize * 2) >= px) o.inSampleSize *= 2;
+            o.inJustDecodeBounds = false;
+            return android.graphics.BitmapFactory.decodeByteArray(art, 0, art.length, o);
+        } catch (RuntimeException e) {
+            return null;                                           // unreadable / unsupported file
+        } finally {
+            r.release();
+        }
     }
 
     private static String stripExt(String name) {
