@@ -475,6 +475,11 @@ public class MainActivity extends Activity {
             badge.setText(it.ext.length() > 4 ? it.ext.substring(0, 4).toUpperCase(Locale.ROOT)
                     : it.ext.toUpperCase(Locale.ROOT));
             badge.setBackground(round(it.kind != null ? it.kind.color : 0xFF5B6270, dp(8)));
+            // Photos and videos get a 2.5× tile so the picture is recognisable; rows are recycled
+            // across kinds, so the size is set on every bind.
+            int side = dp(tileDp(it));
+            ViewGroup.LayoutParams lp = tile.getLayoutParams();
+            if (lp.width != side) { lp.width = side; lp.height = side; tile.setLayoutParams(lp); }
             bindThumb(thumb, it);
             ((TextView) col.getChildAt(0)).setText(stripExt(it.name));
             ((TextView) col.getChildAt(1)).setText(timeLabel(it.modified) + "  ·  " + sizeLabel(it.size)
@@ -507,7 +512,7 @@ public class MainActivity extends Activity {
         thumb.setClipToOutline(true);                       // rounded corners like the badge
         thumb.setVisibility(View.GONE);
         tile.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
-        row.addView(tile, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        row.addView(tile, new LinearLayout.LayoutParams(dp(TILE_DP), dp(TILE_DP)));
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(12), 0, 0, 0);
@@ -536,6 +541,13 @@ public class MainActivity extends Activity {
     }
 
     // ── thumbnails ───────────────────────────────────────────────────────────────────────────
+    private static final int TILE_DP = 46;                        // badge tile (documents, audio)
+    private static final int MEDIA_TILE_DP = 115;                 // photos & videos: 2.5 × 46
+
+    private static int tileDp(Item it) {
+        return it.kind == IMAGE || it.kind == VIDEO ? MEDIA_TILE_DP : TILE_DP;
+    }
+
     private final ExecutorService thumbIo = Executors.newFixedThreadPool(3);
     private final Set<Long> noThumb = new HashSet<>();            // audio without album art, broken files
     private final LruCache<Long, Bitmap> thumbs = new LruCache<Long, Bitmap>(
@@ -552,7 +564,7 @@ public class MainActivity extends Activity {
         view.setImageDrawable(null);
         view.setVisibility(View.GONE);
         if (media == null || noThumb.contains(it.id)) return;
-        final int px = dp(46) * 2;
+        final int px = it.kind == IMAGE || it.kind == VIDEO ? dp(tileDp(it)) : dp(TILE_DP) * 2;
         thumbIo.execute(() -> {
             if (!Long.valueOf(it.id).equals(view.getTag())) return;  // row already recycled
             Bitmap b;
