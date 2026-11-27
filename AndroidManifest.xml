@@ -48,6 +48,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Full-screen photo viewer (zoom, swipe between photos of the current list). -->
+        <activity
+            android:name=".ImageViewerActivity"
+            android:exported="false"
+            android:theme="@style/Theme.RecentFiles.Viewer"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density" />
+
         <!-- Lends other apps read access to one file at a time (content://…/f/<path>). -->
         <provider
             android:name=".FilesProvider"

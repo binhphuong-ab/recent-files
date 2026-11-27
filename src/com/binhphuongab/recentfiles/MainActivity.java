@@ -168,10 +168,40 @@ public class MainActivity extends Activity {
         super.onResume();
         boolean granted = Environment.isExternalStorageManager();
         permissionBanner.setVisibility(granted ? View.GONE : View.VISIBLE);
-        if (granted) load();
+        if (granted) {
+            load();
+            getContentResolver().registerContentObserver(MediaStore.Files.getContentUri("external"), true, mediaObserver);
+        }
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        getContentResolver().unregisterContentObserver(mediaObserver);
+        ui.removeCallbacks(reloadSoon);
     }
 
     @Override protected void onDestroy() { io.shutdownNow(); thumbIo.shutdownNow(); super.onDestroy(); }
+
+    // While visible, follow MediaStore: files added, deleted or renamed by any app (Gallery,
+    // Zalo, Dropsync, adb…) show up without reopening. Bursts (a sync of 50 files) are coalesced.
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable reloadSoon = this::load;
+    private final android.database.ContentObserver mediaObserver = new android.database.ContentObserver(ui) {
+        @Override public void onChange(boolean selfChange) {
+            ui.removeCallbacks(reloadSoon);
+            ui.postDelayed(reloadSoon, 700);
+        }
+    };
+
+    /** The list can be a moment behind the disk; drop a row whose file is already gone. */
+    private boolean dropIfGone(Item it) {
+        if (it.file.exists()) return false;
+        all.remove(it);
+        styleChips();
+        refresh();
+        Toast.makeText(this, "File này không còn nữa (đã bị xoá hoặc di chuyển)", Toast.LENGTH_SHORT).show();
+        return true;
+    }
 
     // ── UI ───────────────────────────────────────────────────────────────────────────────────
     private void buildUi() {
@@ -240,10 +270,12 @@ public class MainActivity extends Activity {
         list.setAdapter(adapter);
         list.setOnItemClickListener((p, v, pos, id) -> {
             Object o = rows.get(pos);
-            if (o instanceof Item) onPick((Item) o);
+            if (!(o instanceof Item)) return;
+            if (deleteMode) trash((Item) o); else onPick((Item) o);
         });
         list.setOnItemLongClickListener((p, v, pos, id) -> {
             Object o = rows.get(pos);
+            if (deleteMode) return true;                        // no menu while deleting
             if (o instanceof Item) { showActions((Item) o); return true; }
             return false;
         });
@@ -259,6 +291,21 @@ public class MainActivity extends Activity {
         frame.addView(list, new android.widget.FrameLayout.LayoutParams(-1, -1));
         frame.addView(emptyView, new android.widget.FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         list.setEmptyView(emptyView);
+
+        undoButton = text("↩  Back", 16, Color.WHITE);
+        undoButton.setTypeface(Typeface.DEFAULT_BOLD);
+        undoButton.setGravity(Gravity.CENTER);
+        undoButton.setPadding(dp(26), dp(13), dp(26), dp(13));
+        GradientDrawable ub = round(0xFF2C2F36, dp(26));
+        ub.setStroke(dp(2), DELETE_RED);
+        undoButton.setBackground(ub);
+        undoButton.setElevation(dp(6));
+        undoButton.setVisibility(View.GONE);
+        undoButton.setOnClickListener(v -> undoLast());
+        android.widget.FrameLayout.LayoutParams ulp =
+                new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        ulp.bottomMargin = dp(24);
+        frame.addView(undoButton, ulp);
         root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
 
         setContentView(root);
@@ -269,7 +316,23 @@ public class MainActivity extends Activity {
         TextView c = text(k.label, 14, TEXT);
         c.setTag(k);
         c.setPadding(dp(14), dp(7), dp(14), dp(7));
+        // Hold a chip 3 s → delete mode. The chip fades green → red while held, so letting go
+        // early simply cancels; a scroll of the chip row cancels too (ACTION_CANCEL).
+        c.setOnTouchListener((v, e) -> {
+            if (picking || deleteMode) return false;
+            switch (e.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN: startHold((TextView) v); break;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL: cancelHold(); break;
+            }
+            return false;                                        // keep the normal click working
+        });
         c.setOnClickListener(v -> {
+            if (holdFired) { holdFired = false; return; }       // the release that ended a 3 s hold
+            if (deleteMode) {                                     // any chip tap leaves delete mode
+                exitDeleteMode();
+                if (v.getTag() == selected) return;
+            }
             selected = (Kind) v.getTag();
             if (!picking) prefs.edit().putString("kind", selected.label).apply();   // picker choice is per-call
             styleChips();
@@ -290,9 +353,120 @@ public class MainActivity extends Activity {
             int n = k == ALL ? all.size() : counts[Arrays.asList(KINDS).indexOf(k)];
             c.setText(all.isEmpty() ? k.label : k.label + "  " + n);
             c.setTextColor(on ? Color.WHITE : (n == 0 && !all.isEmpty() ? 0xFF5A5F68 : 0xFFC9CED6));
-            GradientDrawable d = round(on ? ACCENT : SURFACE, dp(18));
+            GradientDrawable d = round(on ? (deleteMode ? DELETE_RED : ACCENT) : SURFACE, dp(18));
             c.setBackground(d);
         }
+    }
+
+    // ── delete mode ──────────────────────────────────────────────────────────────────────────
+    // Hold a chip 3 s: it turns red and every tap on a file moves that file to the system trash
+    // at once (no confirmation). "↩ Back" restores the most recent one, repeatedly. Tapping a
+    // chip (or the Back key) leaves the mode; trashed files stay in the trash (30 days).
+    private static final int DELETE_RED = 0xFFC62828;
+    private boolean deleteMode, holdFired;
+    private android.animation.ValueAnimator hold;
+    private final java.util.ArrayDeque<Item> undoStack = new java.util.ArrayDeque<>();
+    private TextView undoButton;
+
+    private void startHold(TextView chip) {
+        cancelHold();
+        GradientDrawable bg = round(chip.getTag() == selected ? ACCENT : SURFACE, dp(18));
+        chip.setBackground(bg);
+        hold = android.animation.ValueAnimator.ofArgb(chip.getTag() == selected ? ACCENT : SURFACE, DELETE_RED);
+        hold.setDuration(3000);
+        hold.addUpdateListener(a -> bg.setColor((int) a.getAnimatedValue()));
+        hold.addListener(new android.animation.AnimatorListenerAdapter() {
+            boolean cancelled;
+            @Override public void onAnimationCancel(android.animation.Animator a) { cancelled = true; }
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                if (cancelled) return;
+                holdFired = true;
+                chip.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                enterDeleteMode((Kind) chip.getTag());
+            }
+        });
+        hold.start();
+    }
+
+    private void cancelHold() {
+        if (hold != null && hold.isRunning()) { hold.cancel(); styleChips(); }
+        hold = null;
+    }
+
+    private void enterDeleteMode(Kind k) {
+        deleteMode = true;
+        selected = k;
+        if (!picking) prefs.edit().putString("kind", selected.label).apply();
+        undoStack.clear();
+        styleChips();
+        refresh();
+        updateUndo();
+        Toast.makeText(this, "Chế độ xoá: chạm file nào là chuyển file đó vào thùng rác", Toast.LENGTH_SHORT).show();
+    }
+
+    private void exitDeleteMode() {
+        deleteMode = false;
+        undoStack.clear();
+        styleChips();
+        updateUndo();
+    }
+
+    private void trash(Item it) {
+        if (dropIfGone(it)) return;
+        String err = setTrashed(it, true);
+        if (err != null) { Toast.makeText(this, "Không xoá được: " + err, Toast.LENGTH_LONG).show(); return; }
+        all.remove(it);
+        undoStack.push(it);
+        styleChips();
+        refresh();
+        updateUndo();
+    }
+
+    private void undoLast() {
+        Item it = undoStack.peek();
+        if (it == null) return;
+        String err = setTrashed(it, false);
+        if (err != null) { Toast.makeText(this, "Không khôi phục được: " + err, Toast.LENGTH_LONG).show(); return; }
+        undoStack.pop();
+        // Back into its newest-first slot. Undo runs newest-deleted first, so placing it ahead of
+        // equal timestamps rebuilds the original order of files saved in the same second.
+        int at = 0;
+        while (at < all.size() && all.get(at).modified > it.modified) at++;
+        all.add(at, it);
+        styleChips();
+        refresh();
+        updateUndo();
+    }
+
+    private void updateUndo() {
+        boolean show = deleteMode && !undoStack.isEmpty();
+        undoButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) undoButton.setText("↩  Back" + (undoStack.size() > 1 ? "   (" + undoStack.size() + ")" : ""));
+    }
+
+    /**
+     * System trash via MediaStore IS_TRASHED: the file is renamed to .trashed-<expiry>-name in
+     * place, hidden from every app, restorable, and purged by the system after 30 days. With
+     * "All files access" this needs no per-file consent dialog. Returns an error message or null.
+     */
+    private String setTrashed(Item it, boolean trashed) {
+        android.content.ContentValues v = new android.content.ContentValues();
+        v.put(MediaStore.MediaColumns.IS_TRASHED, trashed ? 1 : 0);
+        Bundle extras = new Bundle();
+        extras.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE);   // to find it again for undo
+        try {
+            int n = getContentResolver().update(MediaStore.Files.getContentUri("external", it.id), v, extras);
+            return n > 0 ? null : "không tìm thấy file";
+        } catch (RuntimeException e) {
+            return e.getMessage();
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (deleteMode) { exitDeleteMode(); return; }
+        super.onBackPressed();
     }
 
     // ── data ─────────────────────────────────────────────────────────────────────────────────
@@ -389,6 +563,7 @@ public class MainActivity extends Activity {
 
     // ── actions ──────────────────────────────────────────────────────────────────────────────
     private void onPick(Item it) {
+        if (dropIfGone(it)) return;
         Uri uri = FilesProvider.uriFor(it.file);
         if (picking) {
             // Persistable, so the caller can takePersistableUriPermission and reopen it next launch.
@@ -399,7 +574,22 @@ public class MainActivity extends Activity {
             finish();
             return;
         }
-        // Photos/videos/audio open through their MediaStore URI, so Gallery and players get the
+        // Photos open in our own viewer, swiping through the photos of the list as it is now
+        // (same chip, search and order). Long-press "Mở bằng app khác…" still reaches Gallery.
+        if (it.kind == IMAGE) {
+            List<ImageViewerActivity.Entry> photos = new ArrayList<>();
+            int at = 0;
+            for (Object o : rows) {
+                if (!(o instanceof Item) || ((Item) o).kind != IMAGE) continue;
+                Item p = (Item) o;
+                if (p == it) at = photos.size();
+                photos.add(new ImageViewerActivity.Entry(p.file,
+                        timeLabel(p.modified) + "  ·  " + sizeLabel(p.size) + "  ·  " + p.folder));
+            }
+            ImageViewerActivity.open(this, photos, at);
+            return;
+        }
+        // Videos/audio open through their MediaStore URI, so Gallery and players get the
         // item they know (swipe to neighbours, edit, details) rather than an anonymous stream.
         Uri media = it.mediaUri();
         Intent view = viewIntent(it, media != null ? media : uri);
@@ -481,7 +671,9 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams lp = tile.getLayoutParams();
             if (lp.width != side) { lp.width = side; lp.height = side; tile.setLayoutParams(lp); }
             bindThumb(thumb, it);
-            ((TextView) col.getChildAt(0)).setText(stripExt(it.name));
+            TextView nameView = (TextView) col.getChildAt(0);
+            nameView.setMaxLines(side > dp(TILE_DP) ? 3 : 2);  // the tall media tile leaves room for a 3rd line
+            nameView.setText(stripExt(it.name));
             ((TextView) col.getChildAt(1)).setText(timeLabel(it.modified) + "  ·  " + sizeLabel(it.size)
                     + "  ·  " + it.folder);
             return row;
