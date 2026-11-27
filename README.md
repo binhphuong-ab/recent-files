@@ -1,7 +1,7 @@
-# File gần đây
+# Recent Files
 
-A tiny Android app (≈40 KB) that lists every document on the phone **newest first**, with
-one-tap filters by type — MD · PDF · HTML · DOCX · XLSX · PPTX · TXT · EPUB · ZIP · APK — and a
+A tiny Android app (≈40 KB) that lists every document, photo, video and audio file on the phone **newest first**, with
+one-tap filters by type — MD · PDF · Ảnh (photos) · Video · MP3 (all audio) · HTML · DOC/DOCX · XLSX · PPTX · TXT · EPUB · ZIP · APK — and a
 search box over file names.
 
 - **Tap** a file to open it in its default app; **long-press** for *Open with…*, *Share…*,
@@ -12,7 +12,7 @@ search box over file names.
 
 ## How it works
 
-- One `MediaStore.Files` query for all supported extensions, sorted by `date_modified`;
+- One `MediaStore.Files` query (documents by extension, media by media type / MIME, so every image, video and audio format counts), sorted by `date_modified`;
   chips and search filter that list in memory.
 - `FilesProvider` — a minimal read-only stand-in for AndroidX `FileProvider` — lends other
   apps read access to one file at a time (`content://com.binhphuongab.recentfiles.files/f/…`).

@@ -20,7 +20,7 @@
     </queries>
 
     <application
-        android:label="File gần đây"
+        android:label="Recent Files"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/Theme.RecentFiles"

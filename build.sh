@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "File gần đây" for Android without Gradle, straight from the SDK tools
+# Builds "Recent Files" for Android without Gradle, straight from the SDK tools
 # (same recipe as MDReader/android/build.sh).
 #   ./build.sh               build build/RecentFiles.apk, install it, grant "All files access"
 #   ./build.sh --no-install

@@ -5,10 +5,12 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
@@ -21,6 +23,8 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.LruCache;
+import android.util.Size;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -30,7 +34,9 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -51,7 +57,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Every document on the phone, newest first, one tap to narrow by type (.md, .pdf, .html, .docx…)
+ * Every document, photo, video and audio file on the phone, newest first, one tap to narrow by
+ * type (.md, .pdf, photos, videos, audio, .html, .docx…)
  * and a search box over file names. Launched from the home screen it opens the tapped file in its
  * default app; launched as GET_CONTENT (the system picker's "Browse files in other apps" row) it
  * hands the tapped file back to the app that asked.
@@ -59,32 +66,57 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
 
     // ── file types ───────────────────────────────────────────────────────────────────────────
+    /**
+     * A chip. Document kinds match by extension; media kinds match by MediaStore media type or
+     * MIME prefix, so every format counts (heic, avif, webp, gif, mkv, 3gp, m4a, amr, opus…).
+     */
     private static final class Kind {
-        final String label; final String[] exts; final int color;
-        Kind(String label, int color, String... exts) { this.label = label; this.color = color; this.exts = exts; }
+        final String label; final String[] exts; final int color; final int mediaType; final String mimePrefix;
+        Kind(String label, int color, String... exts) { this(label, color, 0, null, exts); }
+        Kind(String label, int color, int mediaType, String mimePrefix, String... exts) {
+            this.label = label; this.color = color; this.mediaType = mediaType; this.mimePrefix = mimePrefix; this.exts = exts;
+        }
+        boolean isMedia() { return mediaType != 0; }
     }
+    private static final int MT_IMAGE = MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE,
+            MT_AUDIO = MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO,
+            MT_VIDEO = MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
     private static final Kind ALL = new Kind("Tất cả", 0);
+    private static final Kind IMAGE = new Kind("Ảnh", 0xFFB7791F, MT_IMAGE, "image/");
+    private static final Kind VIDEO = new Kind("Video", 0xFF9F1239, MT_VIDEO, "video/");
+    private static final Kind AUDIO = new Kind("MP3", 0xFF0F766E, MT_AUDIO, "audio/");
     private static final Kind[] KINDS = {
             new Kind("MD", 0xFF1F6B47, "md", "markdown"),
             new Kind("PDF", 0xFFB03A2E, "pdf"),
+            IMAGE, VIDEO, AUDIO,
             new Kind("HTML", 0xFFC0612B, "html", "htm", "mhtml"),
-            new Kind("DOCX", 0xFF2B579A, "docx", "doc"),
+            new Kind("DOC/DOCX", 0xFF2B579A, "docx", "doc"),
             new Kind("XLSX", 0xFF4D7C0F, "xlsx", "xls", "csv"),
             new Kind("PPTX", 0xFFB7472A, "pptx", "ppt"),
             new Kind("TXT", 0xFF5B6270, "txt"),
-            new Kind("EPUB", 0xFF0E7490, "epub"),
+            new Kind("EPUB", 0xFF475569, "epub"),
             new Kind("ZIP", 0xFF7A5C3E, "zip", "rar", "7z"),
             new Kind("APK", 0xFF3B6E52, "apk"),
     };
 
     private static final class Item {
-        final File file; final String name; final String ext; final long modified; final long size;
-        final Kind kind; final String folder;
-        Item(File file, String name, long modified, long size) {
-            this.file = file; this.name = name; this.modified = modified; this.size = size;
+        final long id; final File file; final String name; final String ext; final long modified; final long size;
+        final Kind kind; final String folder; final String mime; final int mediaType;
+        Item(long id, File file, String name, long modified, long size, int mediaType, String mime) {
+            this.id = id; this.file = file; this.name = name; this.modified = modified; this.size = size;
+            this.mediaType = mediaType;
             this.ext = FilesProvider.extOf(name);
-            this.kind = kindOf(ext);
+            this.kind = kindOf(ext, mediaType, mime);
             this.folder = shortFolder(file.getParent());
+            this.mime = mime != null ? mime : FilesProvider.mimeFor(name);
+        }
+        /** content://media/… for photos, videos and audio — what Gallery / players expect. Null for
+         *  documents and for media in .nomedia folders, which aren't in the Images/Video/Audio tables. */
+        Uri mediaUri() {
+            Uri base = mediaType == MT_IMAGE ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    : mediaType == MT_VIDEO ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    : mediaType == MT_AUDIO ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI : null;
+            return base == null ? null : ContentUris.withAppendedId(base, id);
         }
     }
 
@@ -119,7 +151,10 @@ public class MainActivity extends Activity {
         // but can still switch chips; any other type stays a hard filter.
         if (wantedMime != null) {
             for (Kind k : KINDS) {
-                if (FilesProvider.mimeFor("x." + k.exts[0]).equalsIgnoreCase(wantedMime)) {
+                boolean match = k.isMedia()
+                        ? wantedMime.toLowerCase(Locale.ROOT).startsWith(k.mimePrefix)   // image/*, video/mp4…
+                        : FilesProvider.mimeFor("x." + k.exts[0]).equalsIgnoreCase(wantedMime);
+                if (match) {
                     selected = k;
                     wantedMime = null;
                     break;
@@ -136,7 +171,7 @@ public class MainActivity extends Activity {
         if (granted) load();
     }
 
-    @Override protected void onDestroy() { io.shutdownNow(); super.onDestroy(); }
+    @Override protected void onDestroy() { io.shutdownNow(); thumbIo.shutdownNow(); super.onDestroy(); }
 
     // ── UI ───────────────────────────────────────────────────────────────────────────────────
     private void buildUi() {
@@ -154,7 +189,7 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(18), dp(14), dp(18), dp(6));
-        TextView title = text(picking ? "Chọn file" : "File gần đây", 24, TEXT);
+        TextView title = text(picking ? "Chọn file" : "Recent Files", 24, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         countView = text("", 13, MUTED);
@@ -280,32 +315,42 @@ public class MainActivity extends Activity {
     }
 
     private List<Item> queryMediaStore() {
-        List<String> exts = new ArrayList<>();
-        for (Kind k : KINDS) exts.addAll(Arrays.asList(k.exts));
+        final String NAME = MediaStore.MediaColumns.DISPLAY_NAME, DATA = MediaStore.MediaColumns.DATA,
+                TYPE = MediaStore.Files.FileColumns.MEDIA_TYPE, MIME = MediaStore.MediaColumns.MIME_TYPE;
+        List<String> args = new ArrayList<>();
         StringBuilder sel = new StringBuilder("(");
-        String[] args = new String[exts.size()];
-        for (int i = 0; i < exts.size(); i++) {
-            if (i > 0) sel.append(" OR ");
-            sel.append(MediaStore.MediaColumns.DISPLAY_NAME).append(" LIKE ?");
-            args[i] = "%." + exts.get(i);
+        for (Kind k : KINDS) {
+            for (String e : k.exts) {
+                if (!args.isEmpty()) sel.append(" OR ");
+                sel.append(NAME).append(" LIKE ?");
+                args.add("%." + e);
+            }
+            if (k.isMedia()) {   // media: by type, or by MIME for files in .nomedia folders (type 0)
+                sel.append(" OR ").append(TYPE).append(" = ").append(k.mediaType)
+                   .append(" OR ").append(MIME).append(" LIKE '").append(k.mimePrefix).append("%'");
+            }
         }
-        sel.append(") AND ").append(MediaStore.MediaColumns.DATA).append(" NOT LIKE '%/Android/data/%'")
-           .append(" AND ").append(MediaStore.MediaColumns.DATA).append(" NOT LIKE '%/Android/obb/%'")
-           .append(" AND ").append(MediaStore.MediaColumns.DATA).append(" NOT LIKE '%/.%'"); // hidden dirs/files
-        String[] proj = {MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME,
-                MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE};
+        sel.append(") AND ").append(DATA).append(" NOT LIKE '%/Android/data/%'")
+           .append(" AND ").append(DATA).append(" NOT LIKE '%/Android/obb/%'")
+           .append(" AND ").append(DATA).append(" NOT LIKE '%/.%'");          // hidden dirs/files (.thumbnails…)
+        String[] proj = {MediaStore.MediaColumns._ID, DATA, NAME, MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.SIZE, TYPE, MIME};
         List<Item> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         try (Cursor c = getContentResolver().query(MediaStore.Files.getContentUri("external"), proj,
-                sel.toString(), args, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
+                sel.toString(), args.toArray(new String[0]), MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
             if (c == null) return out;
             while (c.moveToNext()) {
-                String path = c.getString(0);
+                String path = c.getString(1);
                 if (path == null || !seen.add(path)) continue;
                 File f = new File(path);
-                if (!f.isFile()) continue;                     // index can lag behind deletions
-                String name = c.getString(1) != null ? c.getString(1) : f.getName();
-                out.add(new Item(f, name, c.getLong(2) * 1000L, c.getLong(3)));
+                int mediaType = c.getInt(5);
+                // Documents: the index can lag behind deletions. Media is kept in sync by the
+                // system, and a stat per photo (thousands of them) would slow every refresh.
+                if (mediaType == 0 && !f.isFile()) continue;
+                String name = c.getString(2) != null ? c.getString(2) : f.getName();
+                Item it = new Item(c.getLong(0), f, name, c.getLong(3) * 1000L, c.getLong(4), mediaType, c.getString(6));
+                if (it.kind != null) out.add(it);
             }
         } catch (RuntimeException e) {
             runOnUiThread(() -> Toast.makeText(this, "Lỗi đọc danh sách: " + e.getMessage(), Toast.LENGTH_LONG).show());
@@ -323,7 +368,7 @@ public class MainActivity extends Activity {
         for (Item it : all) {
             if (selected != ALL && it.kind != selected) continue;
             if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)) continue;
-            if (wantedMime != null && !mimeMatches(wantedMime, FilesProvider.mimeFor(it.name))) continue;
+            if (wantedMime != null && !mimeMatches(wantedMime, it.mime)) continue;
             String h = sectionFor(it.modified, now);
             if (!h.equals(lastHeader)) { rows.add(h); lastHeader = h; }
             rows.add(it);
@@ -347,14 +392,27 @@ public class MainActivity extends Activity {
         Uri uri = FilesProvider.uriFor(it.file);
         if (picking) {
             // Persistable, so the caller can takePersistableUriPermission and reopen it next launch.
-            Intent result = new Intent().setDataAndType(uri, FilesProvider.mimeFor(it.name))
+            Intent result = new Intent().setDataAndType(uri, it.mime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             result.setClipData(ClipData.newRawUri(it.name, uri));
             setResult(RESULT_OK, result);
             finish();
             return;
         }
-        Intent view = viewIntent(it, uri);
+        // Photos/videos/audio open through their MediaStore URI, so Gallery and players get the
+        // item they know (swipe to neighbours, edit, details) rather than an anonymous stream.
+        Uri media = it.mediaUri();
+        Intent view = viewIntent(it, media != null ? media : uri);
+        // Audio goes to our own recorder/player Fast Voice when it's installed; otherwise the
+        // usual default app / chooser. (Long-press "Mở bằng app khác…" stays generic.)
+        if (it.kind == AUDIO) {
+            try {
+                startActivity(new Intent(view).setPackage(FAST_VOICE));
+                return;
+            } catch (ActivityNotFoundException ignored) {
+                // not installed → fall through to the generic intent
+            }
+        }
         try {
             startActivity(view);
         } catch (ActivityNotFoundException e) {
@@ -362,8 +420,10 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String FAST_VOICE = "com.binhphuongab.fastvoice";
+
     private Intent viewIntent(Item it, Uri uri) {
-        Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, FilesProvider.mimeFor(it.name))
+        Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, it.mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         view.setClipData(ClipData.newRawUri(it.name, uri));   // carries the grant through choosers
         return view;
@@ -378,7 +438,7 @@ public class MainActivity extends Activity {
                     if (which == 0) {
                         startActivity(Intent.createChooser(viewIntent(it, uri), "Mở bằng"));
                     } else if (which == 1) {
-                        Intent send = new Intent(Intent.ACTION_SEND).setType(FilesProvider.mimeFor(it.name))
+                        Intent send = new Intent(Intent.ACTION_SEND).setType(it.mime)
                                 .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         send.setClipData(ClipData.newRawUri(it.name, uri));
                         startActivity(Intent.createChooser(send, "Chia sẻ"));
@@ -408,11 +468,14 @@ public class MainActivity extends Activity {
             }
             Item it = (Item) o;
             LinearLayout row = convert instanceof LinearLayout ? (LinearLayout) convert : fileRow();
-            TextView badge = (TextView) row.getChildAt(0);
+            FrameLayout tile = (FrameLayout) row.getChildAt(0);
+            TextView badge = (TextView) tile.getChildAt(0);
+            ImageView thumb = (ImageView) tile.getChildAt(1);
             LinearLayout col = (LinearLayout) row.getChildAt(1);
             badge.setText(it.ext.length() > 4 ? it.ext.substring(0, 4).toUpperCase(Locale.ROOT)
                     : it.ext.toUpperCase(Locale.ROOT));
             badge.setBackground(round(it.kind != null ? it.kind.color : 0xFF5B6270, dp(8)));
+            bindThumb(thumb, it);
             ((TextView) col.getChildAt(0)).setText(stripExt(it.name));
             ((TextView) col.getChildAt(1)).setText(timeLabel(it.modified) + "  ·  " + sizeLabel(it.size)
                     + "  ·  " + it.folder);
@@ -432,10 +495,19 @@ public class MainActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(9), dp(14), dp(9));
         row.setBackground(getDrawable(android.R.drawable.list_selector_background));
+        // Tile = coloured extension badge, with the photo/video thumbnail laid over it once loaded.
+        FrameLayout tile = new FrameLayout(this);
         TextView badge = text("", 11, Color.WHITE);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         badge.setGravity(Gravity.CENTER);
-        row.addView(badge, new LinearLayout.LayoutParams(dp(46), dp(40)));
+        tile.addView(badge, new FrameLayout.LayoutParams(-1, -1));
+        ImageView thumb = new ImageView(this);
+        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumb.setBackground(round(SURFACE, dp(8)));
+        thumb.setClipToOutline(true);                       // rounded corners like the badge
+        thumb.setVisibility(View.GONE);
+        tile.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
+        row.addView(tile, new LinearLayout.LayoutParams(dp(46), dp(46)));
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(12), 0, 0, 0);
@@ -452,9 +524,53 @@ public class MainActivity extends Activity {
     }
 
     // ── formatting ───────────────────────────────────────────────────────────────────────────
-    private static Kind kindOf(String ext) {
+    /** Extension first (documents), then MediaStore media type, then MIME prefix (.nomedia folders). */
+    private static Kind kindOf(String ext, int mediaType, String mime) {
         for (Kind k : KINDS) for (String e : k.exts) if (e.equals(ext)) return k;
+        for (Kind k : KINDS) if (k.isMedia() && k.mediaType == mediaType) return k;
+        if (mime != null) {
+            String m = mime.toLowerCase(Locale.ROOT);
+            for (Kind k : KINDS) if (k.isMedia() && m.startsWith(k.mimePrefix)) return k;
+        }
         return null;
+    }
+
+    // ── thumbnails ───────────────────────────────────────────────────────────────────────────
+    private final ExecutorService thumbIo = Executors.newFixedThreadPool(3);
+    private final Set<Long> noThumb = new HashSet<>();            // audio without album art, broken files
+    private final LruCache<Long, Bitmap> thumbs = new LruCache<Long, Bitmap>(
+            (int) (Runtime.getRuntime().maxMemory() / 1024 / 8)) {    // ⅛ of the heap, in KB
+        @Override protected int sizeOf(Long k, Bitmap b) { return b.getByteCount() / 1024; }
+    };
+
+    /** Show the cached thumbnail, or the badge while the system thumbnail loads off the UI thread. */
+    private void bindThumb(ImageView view, Item it) {
+        Uri media = it.mediaUri();
+        view.setTag(it.id);
+        Bitmap cached = media == null ? null : thumbs.get(it.id);
+        if (cached != null) { view.setImageBitmap(cached); view.setVisibility(View.VISIBLE); return; }
+        view.setImageDrawable(null);
+        view.setVisibility(View.GONE);
+        if (media == null || noThumb.contains(it.id)) return;
+        final int px = dp(46) * 2;
+        thumbIo.execute(() -> {
+            if (!Long.valueOf(it.id).equals(view.getTag())) return;  // row already recycled
+            Bitmap b;
+            try {
+                b = getContentResolver().loadThumbnail(media, new Size(px, px), null);
+            } catch (Exception e) {
+                runOnUiThread(() -> noThumb.add(it.id));
+                return;
+            }
+            final Bitmap bmp = b;
+            runOnUiThread(() -> {
+                thumbs.put(it.id, bmp);
+                if (Long.valueOf(it.id).equals(view.getTag())) {
+                    view.setImageBitmap(bmp);
+                    view.setVisibility(View.VISIBLE);
+                }
+            });
+        });
     }
 
     private static String stripExt(String name) {
